@@ -1,0 +1,1774 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+
+namespace BarangayScholarshipManagementSystem
+{
+    public class Person
+    {
+        public string ID { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Address { get; set; } = "";
+    }
+
+    public class Student : Person
+    {
+        public int Age { get; set; }
+        // Grade now supports decimal values (1.0 - 5.0)
+        public double Grade { get; set; }
+        public string School { get; set; } = "";
+        public string Status { get; set; } = ""; // Pending, Active, Rejected
+        public string ScholarshipApplied { get; set; } = "";
+        // Changed: store "Y" / "N" / "N/A" for family abroad status
+        public string HasFamilyAbroad { get; set; } = ""; // "Y","N","N/A"
+        public string Course { get; set; } = ""; // optional for CHED / notes
+
+        // New: barangay field
+        public string Barangay { get; set; } = "";
+
+        // New: timestamps for approvals/rejections
+        public DateTime? ApprovedAt { get; set; }
+        public DateTime? RejectedAt { get; set; }
+    }
+
+    public class Sponsor : Person
+    {
+        public string Organization { get; set; } = "";
+        public string ContactNumber { get; set; } = "";
+        public string Status { get; set; } = ""; // Pending, Approved, Rejected
+
+        // Monthly income required for registration (new)
+        public decimal MonthlyIncome { get; set; } = 0m;
+
+        // New: timestamps for approvals/rejections
+        public DateTime? ApprovedAt { get; set; }
+        public DateTime? RejectedAt { get; set; }
+    }
+
+    public class Scholarship
+    {
+        public string Name { get; set; } = "";
+        public string Description { get; set; } = "";
+    }
+
+    public class Notification
+    {
+        public string Recipient { get; set; } = "";
+        public string Message { get; set; } = "";
+    }
+
+    public class SponsorshipRequest
+    {
+        public string SponsorID { get; set; } = "";
+        public string StudentID { get; set; } = "";
+        public string Status { get; set; } = ""; // Pending, Approved, Rejected
+    }
+
+    // New: transfer history record
+    public class TransferRecord
+    {
+        public string StudentID { get; set; } = "";
+        public string StudentName { get; set; } = "";
+        public string FromBarangay { get; set; } = "";
+        public string ToBarangay { get; set; } = "";
+        public DateTime TransferredAt { get; set; }
+    }
+
+    class Program
+    {
+        static List<Student> students = new();
+        static List<Sponsor> sponsors = new();
+        static List<Scholarship> scholarships = new();
+        static List<Notification> notifications = new();
+        static List<SponsorshipRequest> sponsorshipRequests = new();
+
+        // New: history of transfers (in-memory)
+        static List<TransferRecord> transferHistory = new();
+
+        // Barangay master list (user-provided). We'll show it alphabetically.
+        // Removed the 28th entry as requested.
+        static readonly string[] Barangays = new[]
+        {
+            "Balungag","Cabungahan","Caliongan","Camangyanan","Cantao-an","Can-abuhan","Canlumad",
+            "Central Poblacion","Cogon","Colunad","Colon","Cuartel","East Poblacion","Inadlong",
+            "Inayagan","Jaguimit","Japa","La Purisima","Lanas","Langtad","Lutac","Mainit",
+            "Manggob","Patag","Pili","Talisay","West Poblacion"
+        };
+
+        // File paths
+        static string folderPath = @"C:\Users\linga\Downloads\SCHOLARSHIPS ACTIVE\";
+        static string studentsFile = Path.Combine(folderPath, "Students.txt"); // legacy
+        static string studentsJsonFile = Path.Combine(folderPath, "Students.json"); // preferred
+        static string studentsInfoFile = Path.Combine(folderPath, "Students_Info.txt"); // readable info file
+        static string sponsorsFile = Path.Combine(folderPath, "Sponsors.txt");
+        static string scholarshipsFile = Path.Combine(folderPath, "Scholarships.txt");
+        static string sponsorshipRequestsFile = Path.Combine(folderPath, "SponsorshipRequests.txt");
+        static string notificationsFile = Path.Combine(folderPath, "Notifications.txt");
+
+        static string studentsPendingFile = Path.Combine(folderPath, "Students_Pending.txt");
+        static string studentsActiveFile = Path.Combine(folderPath, "Students_Active.txt"); // will contain approved entries + timestamp
+        static string studentsRejectedFile = Path.Combine(folderPath, "Students_Rejected.txt");
+
+        static string sponsorsPendingFile = Path.Combine(folderPath, "Sponsors_Pending.txt");
+        static string sponsorsApprovedFile = Path.Combine(folderPath, "Sponsors_Approved.txt");
+        static string sponsorsRejectedFile = Path.Combine(folderPath, "Sponsors_Rejected.txt");
+
+        // LGU & Barangay
+        static string LGU_ID = "AdminLGU";
+        static string LGU_Password = "LGUNAGA";
+        static string Barangay_ID = "24-3853-845";
+        static string Barangay_Name = "Anthony Lingat";
+
+        // external dept id (used to send notification)
+        static string DOST_ID = "DOST";
+
+        // session state for barangay staff
+        static string currentBarangay = "";
+
+        static void Main(string[] args)
+        {
+            Directory.CreateDirectory(folderPath);
+            LoadData();
+            PreloadScholarships();
+            MainMenu();
+        }
+
+        // ---------------- Helpers ----------------
+        static void PrintHeader(string text)
+        {
+            var t = (text ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(t)) return;
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            int innerWidth = Math.Max(30, t.Length + 4);
+            string top = "╔" + new string('═', innerWidth) + "╗";
+            string middle = "║" + t.PadLeft((innerWidth + t.Length) / 2).PadRight(innerWidth) + "║";
+            string bottom = "╚" + new string('═', innerWidth) + "╝";
+            Console.WriteLine(top);
+            Console.WriteLine(middle);
+            Console.WriteLine(bottom);
+            Console.ResetColor();
+        }
+
+        static void PrintError(string text)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine(text);
+            Console.ResetColor();
+        }
+
+        static void PrintSuccess(string text)
+        {
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine(text);
+            Console.ResetColor();
+        }
+
+        // Highlight selection uses foreground only (no background)
+        static void HighlightSelection(string text)
+        {
+            Console.WriteLine();
+            var prev = Console.ForegroundColor;
+            Console.ForegroundColor = ConsoleColor.White;
+            Console.WriteLine(text);
+            Console.ForegroundColor = prev;
+            Thread.Sleep(200);
+        }
+
+        // ReadPassword: masks input with '*' and returns entered string
+        static string ReadPassword(string prompt)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.Write(prompt);
+            Console.ResetColor();
+
+            var pwd = string.Empty;
+            ConsoleKeyInfo key;
+            while (true)
+            {
+                key = Console.ReadKey(intercept: true);
+                if (key.Key == ConsoleKey.Enter)
+                {
+                    Console.WriteLine();
+                    break;
+                }
+                if (key.Key == ConsoleKey.Backspace)
+                {
+                    if (pwd.Length > 0)
+                    {
+                        pwd = pwd.Substring(0, pwd.Length - 1);
+                        Console.Write("\b \b");
+                    }
+                }
+                else if (!char.IsControl(key.KeyChar))
+                {
+                    pwd += key.KeyChar;
+                    Console.Write('*');
+                }
+            }
+            return pwd;
+        }
+
+        static string ReadText(string prompt, bool requireLetter = true)
+        {
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt);
+                Console.ResetColor();
+                var input = Console.ReadLine()?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(input))
+                {
+                    PrintError("Input is required. Try again.");
+                    continue;
+                }
+                if (requireLetter && !input.Any(char.IsLetter))
+                {
+                    PrintError("Please include at least one letter. Try again.");
+                    continue;
+                }
+                return input;
+            }
+        }
+
+        static string ReadAddress(string prompt)
+        {
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt);
+                Console.ResetColor();
+                var input = Console.ReadLine()?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(input))
+                {
+                    PrintError("Address is required. Try again.");
+                    continue;
+                }
+                if (!input.Any(char.IsLetterOrDigit))
+                {
+                    PrintError("Address must contain at least one letter or digit. Try again.");
+                    continue;
+                }
+                return input;
+            }
+        }
+
+        static string ReadName(string prompt)
+        {
+            while (true)
+            {
+                var input = ReadText(prompt, requireLetter: true);
+                if (input.Any(char.IsDigit))
+                {
+                    PrintError("Name must not contain digits. Try again.");
+                    continue;
+                }
+                return input;
+            }
+        }
+
+        // Read decimal helper (used for monthly income)
+        static decimal ReadDecimal(string prompt, decimal min = decimal.MinValue, decimal max = decimal.MaxValue)
+        {
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt);
+                Console.ResetColor();
+                var s = Console.ReadLine()?.Trim() ?? string.Empty;
+                if (decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal v))
+                {
+                    if (v >= min && v <= max) return v;
+                }
+                if (min != decimal.MinValue)
+                    PrintError($"Please enter a valid number (minimum {min.ToString("0.##", CultureInfo.InvariantCulture)}).");
+                else
+                    PrintError("Please enter a valid number.");
+            }
+        }
+
+        // Normalize contact: strip non-digits
+        static string NormalizeContact(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            return new string(raw.Where(char.IsDigit).ToArray());
+        }
+
+        // Validate contact: must be exactly 11 digits and start with "09"
+        static bool IsValidContact(string normalized)
+        {
+            return !string.IsNullOrEmpty(normalized)
+                   && normalized.Length == 11
+                   && normalized.StartsWith("09", StringComparison.Ordinal)
+                   && normalized.All(char.IsDigit);
+        }
+
+        // Read contact number from console with strict validation (11 digits, starts with 09)
+        // On any invalid input show "not enough numbers"
+        static string ReadContactNumber(string prompt)
+        {
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt);
+                Console.ResetColor();
+                var raw = (Console.ReadLine() ?? string.Empty).Trim();
+
+                if (string.IsNullOrEmpty(raw))
+                {
+                    PrintError("not enough numbers");
+                    continue;
+                }
+
+                var normalized = NormalizeContact(raw);
+
+                if (!IsValidContact(normalized))
+                {
+                    PrintError("not enough numbers");
+                    continue;
+                }
+
+                return normalized;
+            }
+        }
+
+        // Read grade as decimal/double. Ask school first (caller passes school).
+        // For CIT (contains "CIT" or "Cebu Institute of Technology"), 5.0 is highest, 1.0 lowest.
+        // For other schools, interpretation is reversed (1.0 highest) but we still accept numeric input 1.0..5.0.
+        // Decimal grades are preserved.
+        static double ReadGrade(string prompt, string school)
+        {
+            bool isCIT = !string.IsNullOrEmpty(school) && (school.IndexOf("CIT", StringComparison.OrdinalIgnoreCase) >= 0
+                             || school.IndexOf("Cebu Institute of Technology", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            string hint = isCIT
+                ? "Enter grade (1.0 - 5.0; 5.0 is highest, 1.0 is lowest): "
+                : "Enter grade (1.0 - 5.0; 1.0 is highest, 5.0 is lowest): ";
+
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt + " " + hint);
+                Console.ResetColor();
+                var s = Console.ReadLine()?.Trim() ?? string.Empty;
+                if (double.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out double g))
+                {
+                    if (g >= 1.0 && g <= 5.0)
+                        return Math.Round(g, 2); // keep up to 2 decimal places
+                }
+                PrintError("Invalid grade. Enter a number between 1.0 and 5.0 (decimals allowed). Try again.");
+            }
+        }
+
+        static int ReadInt(string prompt, int min = int.MinValue, int max = int.MaxValue)
+        {
+            while (true)
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write(prompt);
+                Console.ResetColor();
+                var s = Console.ReadLine();
+                if (int.TryParse(s, out int v) && v >= min && v <= max) return v;
+                PrintError($"Please enter a valid number{(min != int.MinValue || max != int.MaxValue ? $" between {min} and {max}" : "")}.");
+            }
+        }
+
+        // print status with color
+        static void WriteStatusColored(string status)
+        {
+            var prev = Console.ForegroundColor;
+            Console.ForegroundColor = status switch
+            {
+                "Active" => ConsoleColor.Green,
+                "Approved" => ConsoleColor.Green,
+                "Rejected" => ConsoleColor.Red,
+                "Pending" => ConsoleColor.Yellow,
+                _ => ConsoleColor.White
+            };
+            Console.Write(status);
+            Console.ForegroundColor = prev;
+        }
+
+        // basic heuristic: detect common STEM keywords in course name
+        static bool IsStemCourse(string course)
+        {
+            if (string.IsNullOrWhiteSpace(course)) return false;
+            string c = course.ToLowerInvariant();
+            string[] stemKeywords = new[] { "engineering", "computer", "computing", "informatics", "information", "it ", "cs", "science", "biology", "chemistry", "physics", "math", "statistics", "electronics", "mechanical", "civil", "electrical", "architect", "geology" };
+            return stemKeywords.Any(k => c.Contains(k));
+        }
+
+        static string AbroadDisplay(string value)
+        {
+            if (string.Equals(value, "Y", StringComparison.OrdinalIgnoreCase)) return "Yes";
+            if (string.Equals(value, "N", StringComparison.OrdinalIgnoreCase)) return "No";
+            return "N/A";
+        }
+
+        // Return sorted barangay list
+        static List<string> GetSortedBarangays() =>
+            Barangays.OrderBy(b => b, StringComparer.InvariantCultureIgnoreCase).ToList();
+
+        // Build Admin username from barangay: remove non-letters/spaces and uppercase, remove spaces
+        static string BuildAdminUsername(string barangay)
+        {
+            if (string.IsNullOrWhiteSpace(barangay)) return "Admin";
+            var letters = new string(barangay.Where(c => !char.IsWhiteSpace(c) && char.IsLetter(c)).ToArray());
+            return "Admin" + letters.ToUpperInvariant();
+        }
+
+        // Show barangay selection and return chosen value
+        static string ChooseBarangayPrompt(string prompt = "Choose Barangay (number): ")
+        {
+            var list = GetSortedBarangays();
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("\nBarangay list (choose number):");
+            Console.ResetColor();
+            for (int i = 0; i < list.Count; i++)
+            {
+                Console.WriteLine($"[{i + 1}] {list[i]}");
+            }
+            int sel = ReadInt(prompt, 1, list.Count);
+            return list[sel - 1];
+        }
+
+        // ---------------- Table printer ----------------
+        // NOTE: student table now shows Barangay (address removed from student view as requested).
+        static void PrintStudentsTable(IEnumerable<Student> list, string title = null)
+        {
+            var rows = list?.ToList() ?? new List<Student>();
+            int idW = Math.Max(4, rows.Any() ? rows.Max(r => (r.ID ?? "").Length) : 4);
+            int nameW = Math.Max(10, rows.Any() ? Math.Min(30, rows.Max(r => (r.Name ?? "").Length)) : 10);
+            int barangayW = Math.Max(12, rows.Any() ? Math.Min(30, rows.Max(r => (r.Barangay ?? "").Length)) : 12);
+            int ageW = 3;
+            int gradeW = 4; // allow decimal like 4.25
+            int schoolW = Math.Max(8, rows.Any() ? Math.Min(25, rows.Max(r => (r.School ?? "").Length)) : 8);
+            int statusW = Math.Max(6, rows.Any() ? Math.Min(10, rows.Max(r => (r.Status ?? "").Length)) : 6);
+            int schW = Math.Max(10, rows.Any() ? Math.Min(20, rows.Max(r => (r.ScholarshipApplied ?? "").Length)) : 10);
+
+            string sep = " | ";
+            string headerFmt = $"{{0,-{idW}}}{sep}{{1,-{nameW}}}{sep}{{2,-{barangayW}}}{sep}{{3,{ageW}}}{sep}{{4,{gradeW}}}{sep}{{5,-{schoolW}}}{sep}{{6,-{statusW}}}{sep}{{7,-{schW}}}";
+            int totalWidth = idW + nameW + barangayW + ageW + gradeW + schoolW + statusW + schW + (sep.Length * 7);
+
+            Console.ForegroundColor = ConsoleColor.DarkGray;
+            Console.WriteLine("┌" + new string('─', totalWidth + 2) + "┐");
+            if (!string.IsNullOrEmpty(title))
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine("│ " + title.PadRight(totalWidth) + " │");
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine("├" + new string('─', totalWidth + 2) + "┤");
+            }
+
+            Console.ForegroundColor = ConsoleColor.White;
+            Console.WriteLine("│ " + string.Format(headerFmt, "ID", "Name", "Barangay", "Age", "G", "School", "Status", "Scholarship") + " │");
+            Console.ForegroundColor = ConsoleColor.DarkGray;
+            Console.WriteLine("├" + new string('─', totalWidth + 2) + "┤");
+
+            foreach (var r in rows)
+            {
+                Console.Write("│ ");
+                Console.ResetColor();
+                Console.Write(string.Format($"{{0,-{idW}}}{sep}", r.ID));
+                Console.ForegroundColor = ConsoleColor.White;
+                Console.Write(string.Format($"{{0,-{nameW}}}{sep}", Truncate(r.Name, nameW)));
+                Console.ForegroundColor = ConsoleColor.Gray;
+                Console.Write(string.Format($"{{0,-{barangayW}}}{sep}", Truncate(r.Barangay ?? "", barangayW)));
+                Console.ResetColor();
+                Console.Write(string.Format($"{{0,{ageW}}}{sep}", r.Age));
+                Console.ForegroundColor = ConsoleColor.White;
+                Console.Write(string.Format($"{{0,{gradeW}}}{sep}", r.Grade.ToString("0.##", CultureInfo.InvariantCulture)));
+                Console.ForegroundColor = ConsoleColor.Gray;
+                Console.Write(string.Format($"{{0,-{schoolW}}}{sep}", Truncate(r.School, schoolW)));
+
+                WriteStatusColored(r.Status);
+                Console.Write(string.Format($"{sep}"));
+
+                Console.ForegroundColor = ConsoleColor.Magenta;
+                Console.Write(string.Format($"{{0,-{schW}}}", Truncate(r.ScholarshipApplied, schW)));
+                Console.ResetColor();
+                Console.WriteLine(" │");
+            }
+
+            Console.ForegroundColor = ConsoleColor.DarkGray;
+            Console.WriteLine("└" + new string('─', totalWidth + 2) + "┘");
+            Console.ResetColor();
+        }
+
+        static string Truncate(string input, int max)
+        {
+            if (string.IsNullOrEmpty(input)) return string.Empty.PadRight(max);
+            if (input.Length <= max) return input;
+            return input.Substring(0, Math.Max(0, max - 1)) + "…";
+        }
+
+        // ---------------- Menus & flows ----------------
+        static void MainMenu()
+        {
+            while (true)
+            {
+                Console.Clear();
+                PrintHeader("Barangay Scholarship");
+
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("[1] Barangay Staff");
+                Console.WriteLine("[2] LGU Staff");
+                Console.WriteLine("[3] Applicant");
+                Console.WriteLine("[4] Sponsor");
+                Console.WriteLine("[5] Quit");
+                Console.ResetColor();
+
+                Console.Write("Choice: ");
+                var choice = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+
+                string selText = choice switch
+                {
+                    "1" => "[1] Barangay Staff",
+                    "2" => "[2] LGU Staff",
+                    "3" => "[3] Applicant",
+                    "4" => "[4] Sponsor",
+                    "5" => "[5] Quit",
+                    _ => null
+                };
+                if (selText != null) HighlightSelection(selText);
+
+                switch (choice)
+                {
+                    case "1": BarangayLogin(); break;
+                    case "2": LGULogin(); break;
+                    case "3": ApplicantMenu(); break;
+                    case "4": SponsorMenu(); break;
+                    case "5":
+                        SaveData();
+                        PrintSuccess("Data saved. Exiting...");
+                        return;
+                    default: PrintError("Invalid input."); Thread.Sleep(600); break;
+                }
+            }
+        }
+
+        // Updated BarangayLogin: choose barangay, username must be Admin{BARANGAY_SANITIZED}, password "1234"
+        static void BarangayLogin()
+        {
+            Console.Clear();
+            PrintHeader("Barangay Staff Login");
+
+            // choose barangay first
+            var chosenBarangay = ChooseBarangayPrompt("Select your Barangay (number): ");
+            var expectedUsername = BuildAdminUsername(chosenBarangay);
+
+            Console.Write("Enter Username: ");
+            var username = (Console.ReadLine() ?? string.Empty).Trim();
+            // use masked password
+            var password = ReadPassword("Enter Password: ");
+
+            if (string.Equals(username, expectedUsername, StringComparison.Ordinal)
+                && password == "1234")
+            {
+                // set session barangay and enter barangay menu
+                currentBarangay = chosenBarangay;
+                HighlightSelection($"Logged in as {username} for {currentBarangay}");
+                BarangayMenu(); // now the menu will operate only on currentBarangay
+                currentBarangay = ""; // clear after logout
+            }
+            else
+            {
+                PrintError("Invalid barangay credentials. Username must be " + expectedUsername + " and password is 1234.");
+                Thread.Sleep(900);
+            }
+        }
+
+        static void LGULogin()
+        {
+            Console.Write("Enter LGU ID: ");
+            string id = Console.ReadLine() ?? string.Empty;
+            // masked password
+            var pass = ReadPassword("Enter Password: ");
+            HighlightSelection($"Login attempt: LGU ID={id}");
+            if (id == LGU_ID && pass == LGU_Password) LGUMenu();
+            else { PrintError("Invalid credentials."); Thread.Sleep(1000); }
+        }
+
+        // Barangay menu now operates on currentBarangay only.
+        // Removed Add Student and removed View Sponsorship Records per request.
+        static void BarangayMenu()
+        {
+            if (string.IsNullOrWhiteSpace(currentBarangay))
+            {
+                PrintError("No barangay assigned for session.");
+                return;
+            }
+
+            while (true)
+            {
+                PrintHeader($"\n╔════ Barangay Staff Menu — {currentBarangay} ════╗");
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("[1] View My Barangay Students");
+                Console.WriteLine("[2] Search My Barangay Students");
+                Console.WriteLine("[3] Update My Barangay Student");
+                Console.WriteLine("[4] Delete My Barangay Student");
+                Console.WriteLine("[5] View Scholarships");
+                Console.WriteLine("[6] View Transfer History");
+                Console.WriteLine("[7] Logout");
+                Console.ResetColor();
+
+                Console.Write("Choice: ");
+                var choice = (Console.ReadLine() ?? string.Empty).Trim();
+
+                string sel = choice switch
+                {
+                    "1" => "[1] View My Barangay Students",
+                    "2" => "[2] Search My Barangay Students",
+                    "3" => "[3] Update My Barangay Student",
+                    "4" => "[4] Delete My Barangay Student",
+                    "5" => "[5] View Scholarships",
+                    "6" => "[6] View Transfer History",
+                    "7" => "[7] Logout",
+                    _ => null
+                };
+                if (sel != null) HighlightSelection(sel);
+
+                switch (choice)
+                {
+                    case "1": ViewStudentsForBarangay(); break;
+                    case "2": SearchStudentForBarangay(); break;
+                    case "3": UpdateStudentForBarangay(); break;
+                    case "4": DeleteStudentForBarangay(); break;
+                    case "5": ViewScholarships(); break;
+                    case "6": ViewTransferHistoryForBarangay(); break;
+                    case "7": return;
+                    default: PrintError("Invalid input."); break;
+                }
+            }
+        }
+
+        static void ApplicantMenu()
+        {
+            while (true)
+            {
+                PrintHeader("\n╔══════════ Applicant Menu ══════════╗");
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("[1] Register as Applicant");
+                Console.WriteLine("[2] Apply for Scholarship");
+                Console.WriteLine("[3] View Scholarships");
+                Console.WriteLine("[4] View Notifications");
+                Console.WriteLine("[5] Back");
+                Console.ResetColor();
+
+                Console.Write("Choice: ");
+                var choice = (Console.ReadLine() ?? string.Empty).Trim();
+
+                string sel = choice switch
+                {
+                    "1" => "[1] Register as Applicant",
+                    "2" => "[2] Apply for Scholarship",
+                    "3" => "[3] View Scholarships",
+                    "4" => "[4] View Notifications",
+                    "5" => "[5] Back",
+                    _ => null
+                };
+                if (sel != null) HighlightSelection(sel);
+
+                switch (choice)
+                {
+                    case "1": RegisterApplicant(); break;
+                    case "2": ApplyScholarship(); break;
+                    case "3": ViewScholarships(); break;
+                    case "4": ViewNotificationsPrompt(); break;
+                    case "5": return;
+                    default: PrintError("Invalid input."); break;
+                }
+            }
+        }
+
+        static void SponsorMenu()
+        {
+            while (true)
+            {
+                PrintHeader("\n╔══════════ Sponsor Menu ══════════╗");
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("[1] Register Sponsor");
+                Console.WriteLine("[2] View Available Students");
+                Console.WriteLine("[3] Add or Choose Student to Sponsor");
+                Console.WriteLine("[4] View My Sponsorship Records");
+                Console.WriteLine("[5] Back");
+                Console.ResetColor();
+
+                Console.Write("Choice: ");
+                var choice = (Console.ReadLine() ?? string.Empty).Trim();
+
+                string sel = choice switch
+                {
+                    "1" => "[1] Register Sponsor",
+                    "2" => "[2] View Available Students",
+                    "3" => "[3] Add or Choose Student to Sponsor",
+                    "4" => "[4] View My Sponsorship Records",
+                    "5" => "[5] Back",
+                    _ => null
+                };
+                if (sel != null) HighlightSelection(sel);
+
+                switch (choice)
+                {
+                    case "1": RegisterSponsor(); break;
+                    case "2": ShowAvailableStudents(); break;
+                    case "3": AddOrChooseStudentForSponsor(); break;
+                    case "4": ViewSponsorRecordsBySponsor(); break;
+                    case "5": return;
+                    default: PrintError("Invalid input."); break;
+                }
+            }
+        }
+
+        // ---------------- Student flows (Barangay-limited versions) ----------------
+        // Note: AddStudentForBarangay removed per request. Barangay staff cannot add students directly.
+        static void ViewStudentsForBarangay() => PrintStudentsTable(students.Where(s => string.Equals(s.Barangay, currentBarangay, StringComparison.OrdinalIgnoreCase)), $"Students — {currentBarangay}");
+
+        static void SearchStudentForBarangay()
+        {
+            string q = ReadText("Enter Student ID or Name: ", requireLetter: false);
+            var result = students
+                .Where(s => string.Equals(s.Barangay, currentBarangay, StringComparison.OrdinalIgnoreCase))
+                .Where(s => s.ID.Equals(q, StringComparison.OrdinalIgnoreCase) || s.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (!result.Any()) { PrintError("No student found in your barangay."); return; }
+            PrintStudentsTable(result, "Search Results (" + currentBarangay + ")");
+        }
+
+        static void UpdateStudentForBarangay()
+        {
+            string id = ReadText("Enter Student ID: ", requireLetter: false);
+            var s = students.FirstOrDefault(st => st.ID == id && string.Equals(st.Barangay, currentBarangay, StringComparison.OrdinalIgnoreCase));
+            if (s == null) { PrintError("Student not found in your barangay."); return; }
+            s.Name = ReadName("New Name: ");
+            // do NOT ask for address here (transfer will change barangay only).
+            s.Age = ReadInt("New Age: ", 1, 120);
+            s.School = ReadText("New School: ", requireLetter: true);
+            s.Grade = ReadGrade("New Grade", s.School);
+
+            // Transfer option: record history and change barangay (no address prompt)
+            Console.Write("Transfer student to another barangay? [Y/N]: ");
+            var t = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+            if (t == "Y")
+            {
+                string newBarangay = ChooseBarangayPrompt("Select target Barangay (number): ");
+                if (!string.Equals(newBarangay, s.Barangay, StringComparison.OrdinalIgnoreCase))
+                {
+                    var from = s.Barangay;
+                    s.Barangay = newBarangay;
+                    // when transferring we don't keep the old barangay (it is replaced)
+                    transferHistory.Add(new TransferRecord
+                    {
+                        StudentID = s.ID,
+                        StudentName = s.Name,
+                        FromBarangay = from,
+                        ToBarangay = newBarangay,
+                        TransferredAt = DateTime.UtcNow
+                    });
+                    notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Student {s.Name} (ID:{s.ID}) transferred from {from} to {newBarangay} by {currentBarangay} staff." });
+                    PrintSuccess($"Student transferred from {from} to {newBarangay} (history recorded).");
+                }
+                else
+                {
+                    PrintError("Target barangay is same as current; no transfer recorded.");
+                }
+            }
+
+            PrintSuccess("Student updated.");
+        }
+
+        // View transfer history limited to current barangay (either from or to)
+        static void ViewTransferHistoryForBarangay()
+        {
+            var list = transferHistory
+                .Where(r => string.Equals(r.FromBarangay, currentBarangay, StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(r.ToBarangay, currentBarangay, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(r => r.TransferredAt)
+                .ToList();
+
+            if (!list.Any()) { PrintError("No transfer history for your barangay."); return; }
+
+            int idW = Math.Max(6, list.Max(r => r.StudentID.Length));
+            int nameW = Math.Min(30, Math.Max(8, list.Max(r => r.StudentName.Length)));
+            int fromW = Math.Min(20, Math.Max(8, list.Max(r => r.FromBarangay.Length)));
+            int toW = Math.Min(20, Math.Max(8, list.Max(r => r.ToBarangay.Length)));
+
+            PrintHeader($"\nTransfer History — {currentBarangay}");
+            Console.WriteLine("{0,-" + idW + "} | {1,-" + nameW + "} | {2,-" + fromW + "} -> {3,-" + toW + "} | Date", "StudentID", "Name", "From", "To");
+            Console.WriteLine(new string('-', idW + nameW + fromW + toW + 30));
+
+            foreach (var r in list)
+            {
+                Console.WriteLine("{0,-" + idW + " } | {1,-" + nameW + "} | {2,-" + fromW + "} -> {3,-" + toW + "} | {4}",
+                    r.StudentID, Truncate(r.StudentName, nameW), r.FromBarangay, r.ToBarangay, r.TransferredAt.ToString("yyyy-MM-dd HH:mm"));
+            }
+        }
+
+        static void DeleteStudentForBarangay()
+        {
+            string id = ReadText("Enter Student ID: ", requireLetter: false);
+            var s = students.FirstOrDefault(st => st.ID == id && string.Equals(st.Barangay, currentBarangay, StringComparison.OrdinalIgnoreCase));
+            if (s != null) { students.Remove(s); PrintSuccess("Deleted."); }
+            else PrintError("Student not found in your barangay.");
+        }
+
+        static void AddStudent()
+        {
+            // kept for other roles (global add) — ask barangay explicitly
+            PrintHeader("\n-- Add Student (global) --");
+            string name = ReadName("Enter Student Name: ");
+            // Address removed for applicant/global registration per request
+            int age = ReadInt("Enter Age: ", 1, 120);
+            string school = ReadText("Enter School: ", requireLetter: true);
+            double grade = ReadGrade("Enter Grade", school);
+            string barangay = ChooseBarangayPrompt("Select Barangay (number): ");
+
+            var student = new Student
+            {
+                ID = "STD" + (students.Count + 1).ToString("D3"),
+                Name = name,
+                Address = "", // address not requested for applicants
+                Age = age,
+                School = school,
+                Grade = grade,
+                Barangay = barangay,
+                Status = "Pending"
+            };
+
+            students.Add(student);
+            notifications.Add(new Notification { Recipient = LGU_ID, Message = $"New student {name} (ID: {student.ID}) registered. Pending approval." });
+            PrintSuccess($"Student registered with ID {student.ID}. Notification sent to LGU.");
+            Thread.Sleep(200);
+        }
+
+        static void ViewAllStudents() => PrintStudentsTable(students, "All Students");
+
+        static void SearchStudent()
+        {
+            string q = ReadText("Enter Student ID or Name: ", requireLetter: false);
+            var result = students.Where(s => s.ID.Equals(q, StringComparison.OrdinalIgnoreCase) || s.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (!result.Any()) { PrintError("No student found."); return; }
+            PrintStudentsTable(result, "Search Results");
+        }
+
+        static void UpdateStudent()
+        {
+            string id = ReadText("Enter Student ID: ", requireLetter: false);
+            var s = students.FirstOrDefault(st => st.ID == id);
+            if (s == null) { PrintError("Student not found."); return; }
+            s.Name = ReadName("New Name: ");
+            s.Address = ReadAddress("New Address: ");
+            s.Age = ReadInt("New Age: ", 1, 120);
+            s.School = ReadText("New School: ", requireLetter: true);
+            s.Grade = ReadGrade("New Grade", s.School);
+            Console.Write("Update Barangay? [Y/N]: ");
+            var u = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+            if (u == "Y")
+            {
+                s.Barangay = ChooseBarangayPrompt("Select Barangay (number): ");
+            }
+            PrintSuccess("Student updated.");
+        }
+
+        static void DeleteStudent()
+        {
+            string id = ReadText("Enter Student ID: ", requireLetter: false);
+            var s = students.FirstOrDefault(st => st.ID == id);
+            if (s != null) { students.Remove(s); PrintSuccess("Deleted."); }
+            else PrintError("Student not found.");
+        }
+
+        static void RegisterApplicant() => AddStudent();
+
+        // Modified ApplyScholarship: CHED/DOST ask family question (optional) and DO NOT re-ask course
+        static void ApplyScholarship()
+        {
+            string id = ReadText("Enter your Student ID: ", requireLetter: false);
+            var s = students.FirstOrDefault(st => st.ID == id);
+            if (s == null) { PrintError("ID not found."); return; }
+
+            // if barangay empty ask once (applicant flow)
+            if (string.IsNullOrWhiteSpace(s.Barangay))
+            {
+                s.Barangay = ChooseBarangayPrompt("Select your Barangay (number): ");
+            }
+
+            PrintHeader("\nAvailable Scholarships:");
+            for (int i = 0; i < scholarships.Count; i++) Console.WriteLine($"[{i + 1}] {scholarships[i].Name}");
+            int choice = ReadInt("Choose (number): ", 1, scholarships.Count);
+            var chosen = scholarships[choice - 1].Name;
+            s.ScholarshipApplied = chosen;
+
+            // collect course once for records
+            s.Course = ReadText("Enter your Course (e.g. Business Administration): ", requireLetter: true);
+
+            // family abroad logic:
+            if (string.Equals(chosen, "OWWA", StringComparison.OrdinalIgnoreCase))
+            {
+                // required
+                while (true)
+                {
+                    Console.Write("Does the applicant have parent(s) or siblings living abroad? [Y/N]: ");
+                    var ans = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                    if (ans == "Y") { s.HasFamilyAbroad = "Y"; break; }
+                    if (ans == "N") { s.HasFamilyAbroad = "N"; break; }
+                    PrintError("Please answer Y or N.");
+                }
+            }
+            else if (string.Equals(chosen, "CHED", StringComparison.OrdinalIgnoreCase) || string.Equals(chosen, "DOST", StringComparison.OrdinalIgnoreCase))
+            {
+                // optional for CHED & DOST: ask and treat "N" or blank as N/A (OWWA enforces Y/N)
+                Console.Write("Do you have parent(s) or siblings living abroad? [Y/N] (optional - press Enter to skip): ");
+                var ans = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (ans == "Y") s.HasFamilyAbroad = "Y";
+                else s.HasFamilyAbroad = "N/A"; // map N and blank to N/A per request
+            }
+            else
+            {
+                // other scholarships - optional
+                Console.Write("Do you have parent(s) or siblings living abroad? [Y/N] (optional - press Enter to skip): ");
+                var ans = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (ans == "Y") s.HasFamilyAbroad = "Y";
+                else if (ans == "N") s.HasFamilyAbroad = "N";
+                else s.HasFamilyAbroad = "N/A";
+            }
+
+            s.Status = "Pending";
+            notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Student {s.Name} applied for {s.ScholarshipApplied} (Course: {s.Course}) HasFamilyAbroad: {s.HasFamilyAbroad} Barangay: {s.Barangay}" });
+            PrintSuccess("Application saved and sent to LGU.");
+        }
+
+        static void ViewScholarships()
+        {
+            PrintHeader("\nScholarships");
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("\nScholarship          Description                                   Status");
+            Console.ResetColor();
+            foreach (var sc in scholarships)
+            {
+                string status = students.Any(st => st.ScholarshipApplied == sc.Name && st.Status == "Active") ? "Active" : "Inactive";
+                Console.WriteLine("{0,-20} {1,-45} {2,-10}", sc.Name, sc.Description, status);
+            }
+        }
+
+        static void ViewNotifications(string recipient)
+        {
+            var myNotifications = notifications.Where(n => n.Recipient == recipient).ToList();
+            if (!myNotifications.Any()) { PrintError("No notifications."); return; }
+            PrintHeader("\nNotifications:");
+            foreach (var n in myNotifications) Console.WriteLine("- " + n.Message);
+        }
+
+        static void ViewNotificationsPrompt()
+        {
+            string id = ReadText("Enter your ID: ", requireLetter: false);
+            ViewNotifications(id);
+        }
+
+        // Sponsor flows - updated to require monthly income >= 70,000 and request address on registration
+        static void RegisterSponsor()
+        {
+            PrintHeader("\n-- Register Sponsor --");
+            string name = ReadName("Name: ");
+            string org = ReadText("Organization: ", requireLetter: true);
+
+            // request address (new requirement)
+            string address = ReadAddress("Address: ");
+
+            // monthly income requirement
+            decimal income = ReadDecimal("Monthly income (PHP) - minimum 70000: ", 70000m, decimal.MaxValue);
+
+            // strict contact validation: must be digits only, start with 09 and be exactly 11 digits
+            string contact = ReadContactNumber("Phone number: ");
+
+            string id = "SP" + (sponsors.Count + 1).ToString("D3");
+            sponsors.Add(new Sponsor { ID = id, Name = name, Organization = org, Address = address, ContactNumber = contact, Status = "Pending", MonthlyIncome = income });
+            notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Sponsor {name} registered pending approval. Income: {income.ToString("0.##", CultureInfo.InvariantCulture)}" });
+            PrintSuccess($"Sponsor registered with ID {id}. Await LGU approval.");
+        }
+
+        static void ShowAvailableStudents()
+        {
+            string spID = ReadText("Enter Sponsor ID: ", requireLetter: false);
+            var sp = sponsors.FirstOrDefault(s => s.ID == spID && s.Status == "Approved");
+            if (sp == null) { PrintError("Sponsor not approved or not found."); return; }
+
+            var activeStudents = students.Where(s => s.Status == "Active").ToList();
+            if (!activeStudents.Any()) { PrintError("No active students."); return; }
+
+            PrintStudentsTable(activeStudents, "Available Students");
+        }
+
+        static void AddOrChooseStudentForSponsor()
+        {
+            string sponsorID = ReadText("Enter Sponsor ID: ", requireLetter: false);
+            var sponsor = sponsors.FirstOrDefault(s => s.ID == sponsorID && s.Status == "Approved");
+            if (sponsor == null) { PrintError("Sponsor not approved."); return; }
+
+            Console.WriteLine("1. Choose existing student");
+            Console.WriteLine("2. Add new student");
+            int opt = ReadInt("Option: ", 1, 2);
+
+            if (opt == 1)
+            {
+                var activeStudents = students.Where(s => s.Status == "Active").ToList();
+                if (!activeStudents.Any()) { PrintError("No active students."); return; }
+
+                PrintStudentsTable(activeStudents, "Choose Student");
+                int selIndex = ReadInt("Select student number (1-based index shown in list): ", 1, activeStudents.Count);
+                var student = activeStudents[selIndex - 1];
+                sponsorshipRequests.Add(new SponsorshipRequest { SponsorID = sponsor.ID, StudentID = student.ID, Status = "Pending" });
+                notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Sponsor {sponsor.Name} requested student {student.Name}." });
+                PrintSuccess("Request sent to LGU for approval.");
+            }
+            else
+            {
+                // Sponsor-added student: DO NOT ask for address (barangay will be chosen).
+                string name = ReadName("Enter Student Name: ");
+                int age = ReadInt("Enter Age: ", 1, 120);
+                string school = ReadText("Enter School: ", requireLetter: true);
+                double grade = ReadGrade("Enter Grade", school);
+
+                // choose barangay for the new student
+                string barangay = ChooseBarangayPrompt("Select Barangay (number): ");
+
+                // Sponsors may only assign SPONSORSHIP scholarship
+                string sch = "SPONSORSHIP";
+                Console.WriteLine("Sponsor may only assign scholarship: SPONSORSHIP");
+
+                var newStudent = new Student
+                {
+                    ID = "STD" + (students.Count + 1).ToString("D3"),
+                    Name = name,
+                    Address = "", // address not collected here
+                    Age = age,
+                    School = school,
+                    Grade = grade,
+                    Barangay = barangay,
+                    Status = "Pending", // IMPORTANT: do NOT auto-approve — await LGU approval
+                    ScholarshipApplied = sch
+                };
+
+                // Ask course / family-abroad for record (optional logic similar to other flows)
+                newStudent.Course = ReadText("Enter Course (for records): ", requireLetter: true);
+                Console.Write("Do you have parent(s) or siblings living abroad? [Y/N] (optional - press Enter to skip): ");
+                var ans = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (ans == "Y") newStudent.HasFamilyAbroad = "Y";
+                else if (ans == "N") newStudent.HasFamilyAbroad = "N";
+                else newStudent.HasFamilyAbroad = "N/A";
+
+                students.Add(newStudent);
+
+                // Create sponsorship request pending LGU approval
+                sponsorshipRequests.Add(new SponsorshipRequest { SponsorID = sponsor.ID, StudentID = newStudent.ID, Status = "Pending" });
+
+                // Notify LGU of pending student + sponsorship request
+                notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Sponsor {sponsor.Name} added student {newStudent.Name} (ID:{newStudent.ID}) for sponsorship. Await LGU approval." });
+
+                PrintSuccess("Student added (pending). Await LGU approval for activation and sponsorship.");
+            }
+        }
+
+        static void ViewSponsorRecordsBySponsor()
+        {
+            string sponsorID = ReadText("Enter Sponsor ID: ", requireLetter: false);
+            var requests = sponsorshipRequests.Where(sr => sr.SponsorID == sponsorID).ToList();
+            if (!requests.Any()) { PrintError("No sponsorship records."); return; }
+
+            PrintHeader("\nSponsorship Records");
+            Console.WriteLine("StudentID  StudentName       Status");
+            foreach (var sr in requests)
+            {
+                var student = students.FirstOrDefault(st => st.ID == sr.StudentID);
+                if (student != null)
+                {
+                    Console.Write("{0,-10} {1,-15} ", student.ID, student.Name);
+                    WriteStatusColored(sr.Status);
+                    Console.WriteLine();
+                }
+            }
+        }
+
+        static void ViewSponsorshipRecords()
+        {
+            PrintHeader("\nAll Sponsorship Records");
+            Console.WriteLine("SponsorID  SponsorName      StudentID  StudentName      Status");
+            foreach (var sr in sponsorshipRequests)
+            {
+                var sponsor = sponsors.FirstOrDefault(sp => sp.ID == sr.SponsorID);
+                var student = students.FirstOrDefault(st => st.ID == sr.StudentID);
+                if (sponsor != null && student != null)
+                {
+                    Console.Write("{0,-10} {1,-15} {2,-10} {3,-15} ", sponsor.ID, sponsor.Name, student.ID, student.Name);
+                    WriteStatusColored(sr.Status);
+                    Console.WriteLine();
+                }
+            }
+        }
+
+        // ---------------- LGU methods ----------------
+        static void ApproveRejectApplications()
+        {
+            var pendingStudents = students.Where(s => s.Status == "Pending").ToList();
+            if (!pendingStudents.Any()) { PrintError("No pending students."); return; }
+
+            foreach (var s in pendingStudents)
+            {
+                // show personal info
+                PrintHeader($"\nReview Student: {s.Name} (ID: {s.ID})");
+                Console.WriteLine($"Name     : {s.Name}");
+                Console.WriteLine($"ID       : {s.ID}");
+                Console.WriteLine($"Address  : {s.Address}");
+                Console.WriteLine($"Barangay : {s.Barangay}");
+                Console.WriteLine($"Age      : {s.Age}");
+                Console.WriteLine($"School   : {s.School}");
+                Console.WriteLine($"Course   : {s.Course}");
+                Console.WriteLine($"Grade    : {s.Grade.ToString("0.##", CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Scholarship Applied: {s.ScholarshipApplied}");
+                Console.WriteLine($"Has family/siblings abroad: {AbroadDisplay(s.HasFamilyAbroad)}");
+                Console.WriteLine();
+
+                // show linked sponsors
+                var linkedSponsors = sponsorshipRequests
+                    .Where(r => r.StudentID == s.ID)
+                    .Select(r => sponsors.FirstOrDefault(sp => sp.ID == r.SponsorID))
+                    .Where(sp => sp != null)
+                    .GroupBy(sp => sp.ID)
+                    .Select(g => g.First())
+                    .ToList();
+
+                if (linkedSponsors.Any())
+                {
+                    Console.WriteLine("Linked Sponsors:");
+                    foreach (var sp in linkedSponsors)
+                    {
+                        Console.WriteLine($"  Sponsor ID: {sp.ID}  Name: {sp.Name}  Org: {sp.Organization}  Contact: {sp.ContactNumber}  Status: {sp.Status}");
+                    }
+                    Console.WriteLine();
+                }
+
+                // Apply scholarship-specific validation
+                bool autoReject = false;
+                string applied = s.ScholarshipApplied?.ToUpperInvariant() ?? "";
+
+                if (applied == "DOST" || applied == "CHED")
+                {
+                    bool isCIT = !string.IsNullOrEmpty(s.School) &&
+                                 (s.School.IndexOf("CIT", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  s.School.IndexOf("Cebu Institute of Technology", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                    // grade thresholds: CIT >= 4.4 ; other schools <= 1.6 (because 1.0 is highest there)
+                    bool gradeQualified = isCIT ? s.Grade >= 4.4 : s.Grade <= 1.6;
+
+                    // CHED: removed STEM requirement; only grade checked now
+                    if (!gradeQualified)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine($"Applicant does NOT meet {applied} grade requirement.");
+                        Console.ResetColor();
+                        Console.Write("LGU: Approve anyway? [Y/N]: ");
+                        var respOverride = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                        if (respOverride != "Y") autoReject = true;
+                    }
+
+                    // For DOST/CHED the abroad question is optional and stored accordingly by application flow
+                }
+                else if (applied == "OWWA")
+                {
+                    if (!string.Equals(s.HasFamilyAbroad, "Y", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Console.Write("Does the applicant have parent(s) or siblings living abroad? [Y/N]: ");
+                        var ans = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                        s.HasFamilyAbroad = ans == "Y" ? "Y" : "N";
+                        if (!string.Equals(s.HasFamilyAbroad, "Y", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.ForegroundColor = ConsoleColor.Yellow;
+                            Console.WriteLine("Applicant does NOT meet OWWA requirement (no family abroad).");
+                            Console.ResetColor();
+                            Console.Write("LGU: Approve anyway? [Y/N]: ");
+                            var respOverride = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                            if (respOverride != "Y") autoReject = true;
+                        }
+                    }
+                }
+
+                if (autoReject)
+                {
+                    s.Status = "Rejected";
+                    s.RejectedAt = DateTime.UtcNow;
+                    notifications.Add(new Notification { Recipient = s.ID, Message = $"Your scholarship application for {s.ScholarshipApplied} was rejected by LGU." });
+                    PrintError($"Student {s.ID} rejected.");
+                    continue;
+                }
+
+                Console.Write("Approve student? [A]pprove / [R]eject: ");
+                string resp = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (resp == "A")
+                {
+                    s.Status = "Active";
+                    s.ApprovedAt = DateTime.UtcNow;
+
+                    // Ensure the approved student is associated with their Barangay (already stored when registered).
+                    // Add notification and inform external departments when needed.
+                    notifications.Add(new Notification { Recipient = s.ID, Message = $"Your scholarship application for {s.ScholarshipApplied} was approved by LGU." });
+
+                    if (applied == "DOST")
+                    {
+                        notifications.Add(new Notification { Recipient = DOST_ID, Message = $"DOST candidate approved: {s.Name} (ID: {s.ID}) from {s.School} Grade:{s.Grade.ToString("0.##", CultureInfo.InvariantCulture)} Course:{s.Course}" });
+                    }
+
+                    PrintSuccess($"Student {s.ID} approved and assigned to barangay: {(string.IsNullOrWhiteSpace(s.Barangay) ? "(none)" : s.Barangay)}.");
+                }
+                else
+                {
+                    s.Status = "Rejected";
+                    s.RejectedAt = DateTime.UtcNow;
+                    notifications.Add(new Notification { Recipient = s.ID, Message = $"Your scholarship application for {s.ScholarshipApplied} was rejected by LGU." });
+                    PrintError($"Student {s.ID} rejected.");
+                }
+            }
+        }
+
+        static void ApproveRejectSponsors()
+        {
+            var pendingSponsors = sponsors.Where(s => s.Status == "Pending").ToList();
+            if (!pendingSponsors.Any()) { PrintError("No pending sponsors."); return; }
+
+            foreach (var s in pendingSponsors)
+            {
+                // show sponsor personal info
+                PrintHeader($"\nReview Sponsor: {s.Name} (ID: {s.ID})");
+                Console.WriteLine($"Name : {s.Name}");
+                Console.WriteLine($"ID   : {s.ID}");
+                Console.WriteLine($"Org  : {s.Organization}");
+                Console.WriteLine($"Contact: {s.ContactNumber}");
+                Console.WriteLine($"Address: {s.Address}");
+                Console.WriteLine($"Monthly Income: {s.MonthlyIncome.ToString("0.##", CultureInfo.InvariantCulture)}");
+                Console.WriteLine();
+
+                Console.Write("Approve sponsor? [A]pprove / [R]eject: ");
+                string resp = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (resp == "A")
+                {
+                    s.Status = "Approved";
+                    s.ApprovedAt = DateTime.UtcNow;
+                    notifications.Add(new Notification { Recipient = s.ID, Message = $"Your sponsorship approval granted." });
+                    PrintSuccess($"Sponsor {s.ID} approved.");
+                }
+                else
+                {
+                    s.Status = "Rejected";
+                    s.RejectedAt = DateTime.UtcNow;
+                    notifications.Add(new Notification { Recipient = s.ID, Message = $"Your sponsorship rejected." });
+                    PrintError($"Sponsor {s.ID} rejected.");
+                }
+            }
+        }
+
+        static void ReviewSponsorshipRequests()
+        {
+            var pendingRequests = sponsorshipRequests.Where(r => r.Status == "Pending").ToList();
+            if (!pendingRequests.Any()) { PrintError("No pending requests."); return; }
+
+            foreach (var r in pendingRequests)
+            {
+                var student = students.FirstOrDefault(s => s.ID == r.StudentID);
+                var sponsor = sponsors.FirstOrDefault(s => s.ID == r.SponsorID);
+                if (student == null || sponsor == null) continue;
+
+                PrintHeader($"\nSponsorship Request: Sponsor {sponsor.Name} -> Student {student.Name}");
+                Console.WriteLine($"Sponsor: {sponsor.Name} (ID: {sponsor.ID}) Org: {sponsor.Organization}");
+                Console.WriteLine($"Student: {student.Name} (ID: {student.ID}) School: {student.School} Grade: {student.Grade.ToString("0.##", CultureInfo.InvariantCulture)} Course: {student.Course}");
+                Console.Write("Approve request? [A]pprove / [R]eject: ");
+                var resp = (Console.ReadLine() ?? string.Empty).Trim().ToUpper();
+                if (resp == "A")
+                {
+                    r.Status = "Approved";
+                    // when approved, set sponsorship record approved; keep student.Status unchanged (LGU decides activation)
+                    notifications.Add(new Notification { Recipient = sponsor.ID, Message = $"Your sponsorship request for {student.Name} was approved." });
+                    PrintSuccess("Request approved.");
+                }
+                else
+                {
+                    r.Status = "Rejected";
+                    notifications.Add(new Notification { Recipient = sponsor.ID, Message = $"Your sponsorship request for {student.Name} was rejected." });
+                    PrintError("Request rejected.");
+                }
+            }
+        }
+
+        static void ViewActiveStudents()
+        {
+            var active = students.Where(s => s.Status == "Active").ToList();
+            if (!active.Any()) { PrintError("No active students."); return; }
+            PrintStudentsTable(active, "Active Students");
+        }
+
+        // LGU: view rejected students
+        static void ViewRejectedStudents()
+        {
+            var rejected = students.Where(s => s.Status == "Rejected").ToList();
+            if (!rejected.Any()) { PrintError("No rejected students."); return; }
+            PrintStudentsTable(rejected, "Rejected Students");
+        }
+
+        // View sponsors (LGU)
+        static void ViewSponsors()
+        {
+            if (!sponsors.Any()) { PrintError("No sponsors."); return; }
+
+            // Simple column widths
+            int idW = Math.Max(4, sponsors.Max(s => (s.ID ?? "").Length));
+            int nameW = Math.Min(25, Math.Max(6, sponsors.Max(s => (s.Name ?? "").Length)));
+            int orgW = Math.Min(25, Math.Max(10, sponsors.Max(s => (s.Organization ?? "").Length)));
+            int contactW = 12;
+            int addrW = 25;
+            int statusW = 9;
+            string header = $"{{0,-{idW}}} | {{1,-{nameW}}} | {{2,-{orgW}}} | {{3,-{contactW}}} | {{4,-{addrW}}} | {{5,-{statusW}}} | {{6,10}}";
+            PrintHeader("\nSponsors");
+            Console.ForegroundColor = ConsoleColor.White;
+            Console.WriteLine(header, "ID", "Name", "Organization", "Contact", "Address", "Status", "Income");
+            Console.ResetColor();
+            Console.WriteLine(new string('-', idW + nameW + orgW + contactW + addrW + statusW + 30));
+            foreach (var sp in sponsors.OrderBy(x => x.Name))
+            {
+                Console.Write("{0,-" + idW + "} | ", sp.ID);
+                Console.Write("{0,-" + nameW + "} | ", Truncate(sp.Name, nameW));
+                Console.Write("{0,-" + orgW + "} | ", Truncate(sp.Organization, orgW));
+                Console.Write("{0,-" + contactW + "} | ", sp.ContactNumber);
+                Console.Write("{0,-" + addrW + "} | ", Truncate(sp.Address, addrW));
+                var prev = Console.ForegroundColor;
+                WriteStatusColored(sp.Status);
+                Console.ForegroundColor = prev;
+                Console.Write(" | ");
+                Console.WriteLine(sp.MonthlyIncome.ToString("0.##", CultureInfo.InvariantCulture).PadLeft(10));
+            }
+        }
+
+        // New: LGU can pick a barangay and view students from that barangay
+        static void ViewStudentsByBarangay()
+        {
+            var list = GetSortedBarangays();
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("\nSelect Barangay to view students:");
+            Console.ResetColor();
+            for (int i = 0; i < list.Count; i++)
+                Console.WriteLine($"[{i + 1}] {list[i]}");
+
+            int sel = ReadInt("Choose (number): ", 1, list.Count);
+            string chosen = list[sel - 1];
+
+            var studentsInBarangay = students.Where(s => string.Equals(s.Barangay, chosen, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (!studentsInBarangay.Any()) { PrintError($"No students found for {chosen}."); return; }
+            PrintStudentsTable(studentsInBarangay, $"Students in {chosen}");
+        }
+
+        // ---------------- Data I/O ----------------
+        static IEnumerable<Student> ReadStudentsFromFile(string path, string forcedStatus)
+        {
+            var list = new List<Student>();
+            foreach (var l in File.ReadAllLines(path))
+            {
+                if (string.IsNullOrWhiteSpace(l)) continue;
+                var arr = l.Split('|');
+
+                // Detect formats:
+                // - legacy full format (>=11 fields): ID|Name|Address|Age|Grade|School|Status|Scholarship|Course|HasFamilyAbroad|Barangay|Timestamp(optional)
+                // - compact approved format with barangay (7 fields): ID|Name|School|Scholarship|Status|Barangay|Timestamp(optional)
+                // - older compact format (5-6 fields) preserved for backward compatibility
+                if (arr.Length >= 11)
+                {
+                    if (!int.TryParse(arr[3], out int age)) age = 0;
+                    if (!double.TryParse(arr[4], NumberStyles.Number, CultureInfo.InvariantCulture, out double grade)) grade = 0.0;
+                    var s = new Student
+                    {
+                        ID = arr[0],
+                        Name = arr[1],
+                        Address = arr[2],
+                        Age = age,
+                        Grade = grade,
+                        School = arr[5],
+                        Status = forcedStatus,
+                        ScholarshipApplied = arr[7],
+                        Course = arr.Length > 8 ? arr[8] : "",
+                        HasFamilyAbroad = arr.Length > 9 ? (arr[9]?.Trim().ToUpper() ?? "N/A") : "N/A",
+                        Barangay = arr.Length > 10 ? arr[10] : ""
+                    };
+                    // optional timestamp at end
+                    if (arr.Length > 11 && DateTime.TryParse(arr[11], null, DateTimeStyles.RoundtripKind, out DateTime ts))
+                    {
+                        if (forcedStatus == "Active") s.ApprovedAt = ts;
+                        else if (forcedStatus == "Rejected") s.RejectedAt = ts;
+                    }
+                    list.Add(s);
+                }
+                else if (arr.Length >= 7)
+                {
+                    // modern compact with barangay
+                    var s = new Student
+                    {
+                        ID = arr[0],
+                        Name = arr[1],
+                        Address = "",
+                        Age = 0,
+                        Grade = 0.0,
+                        School = arr[2],
+                        ScholarshipApplied = arr[3],
+                        Status = arr[4],
+                        Barangay = arr[5],
+                        HasFamilyAbroad = "N/A"
+                    };
+                    if (arr.Length > 6 && DateTime.TryParse(arr[6], null, DateTimeStyles.RoundtripKind, out DateTime ts))
+                    {
+                        if (string.Equals(s.Status, "Active", StringComparison.OrdinalIgnoreCase)) s.ApprovedAt = ts;
+                        else if (string.Equals(s.Status, "Rejected", StringComparison.OrdinalIgnoreCase)) s.RejectedAt = ts;
+                    }
+                    list.Add(s);
+                }
+                else if (arr.Length >= 5)
+                {
+                    // older compact format
+                    var s = new Student
+                    {
+                        ID = arr[0],
+                        Name = arr[1],
+                        Address = "",
+                        Age = 0,
+                        Grade = 0.0,
+                        School = arr[2],
+                        Status = arr[4], // take from file rather than forcedStatus for robustness
+                        ScholarshipApplied = arr[3],
+                        HasFamilyAbroad = "N/A",
+                        Barangay = ""
+                    };
+                    if (arr.Length > 5 && DateTime.TryParse(arr[5], null, DateTimeStyles.RoundtripKind, out DateTime ts))
+                    {
+                        if (string.Equals(s.Status, "Active", StringComparison.OrdinalIgnoreCase)) s.ApprovedAt = ts;
+                        else if (string.Equals(s.Status, "Rejected", StringComparison.OrdinalIgnoreCase)) s.RejectedAt = ts;
+                    }
+                    list.Add(s);
+                }
+            }
+            return list;
+        }
+
+        static IEnumerable<Sponsor> ReadSponsorsFromFile(string path, string forcedStatus)
+        {
+            var list = new List<Sponsor>();
+            foreach (var l in File.ReadAllLines(path))
+            {
+                if (string.IsNullOrWhiteSpace(l)) continue;
+                var arr = l.Split('|');
+                if (arr.Length < 5) continue;
+
+                var rawContact = arr[3] ?? string.Empty;
+                var normalized = NormalizeContact(rawContact);
+
+                if (!IsValidContact(normalized))
+                {
+                    // keep the raw value but notify LGU for manual review
+                    notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Loaded sponsor {arr[1]} (ID:{arr[0]}) has invalid contact: {rawContact}" });
+                }
+
+                var sp = new Sponsor
+                {
+                    ID = arr[0],
+                    Name = arr[1],
+                    Organization = arr[2],
+                    ContactNumber = IsValidContact(normalized) ? normalized : rawContact,
+                    Status = forcedStatus,
+                    MonthlyIncome = 0m // legacy files won't include income; default to 0
+                };
+
+                // optional timestamp at index 5
+                if (arr.Length > 5 && DateTime.TryParse(arr[5], null, DateTimeStyles.RoundtripKind, out DateTime ts))
+                {
+                    if (forcedStatus == "Approved") sp.ApprovedAt = ts;
+                    else if (forcedStatus == "Rejected") sp.RejectedAt = ts;
+                }
+
+                list.Add(sp);
+            }
+            return list;
+        }
+
+        static void LoadData()
+        {
+            students = new List<Student>();
+            sponsors = new List<Sponsor>();
+            scholarships = new List<Scholarship>();
+            sponsorshipRequests = new List<SponsorshipRequest>();
+            notifications = new List<Notification>();
+            transferHistory = new List<TransferRecord>();
+
+            // prefer JSON for students (if present)
+            if (File.Exists(studentsJsonFile))
+            {
+                try
+                {
+                    var json = File.ReadAllText(studentsJsonFile);
+                    var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                    var loaded = JsonSerializer.Deserialize<List<Student>>(json, opts);
+                    if (loaded != null) students = loaded;
+                }
+                catch { /* ignore */ }
+            }
+
+            // fallback: students info text file (readable), then legacy files
+            if (!students.Any() && File.Exists(studentsInfoFile))
+            {
+                try
+                {
+                    foreach (var l in File.ReadAllLines(studentsInfoFile))
+                    {
+                        if (string.IsNullOrWhiteSpace(l)) continue;
+                        if (l.StartsWith("#")) continue; // skip comment/header lines and section markers
+                        var arr = l.Split('|');
+                        if (arr.Length < 8) continue;
+                        if (!int.TryParse(arr[3], out int age)) age = 0;
+                        if (!double.TryParse(arr[4], NumberStyles.Number, CultureInfo.InvariantCulture, out double grade)) grade = 0.0;
+                        students.Add(new Student { ID = arr[0], Name = arr[1], Address = arr[2], Age = age, Grade = grade, School = arr[5], Status = arr[6], ScholarshipApplied = arr[7], HasFamilyAbroad = "N/A", Barangay = "" });
+                    }
+                }
+                catch { /* ignore */ }
+            }
+
+            if (!students.Any() && File.Exists(studentsFile))
+            {
+                foreach (var l in File.ReadAllLines(studentsFile))
+                {
+                    var arr = l.Split('|');
+                    if (arr.Length < 8) continue;
+                    if (!int.TryParse(arr[3], out int age)) age = 0;
+                    if (!double.TryParse(arr[4], NumberStyles.Number, CultureInfo.InvariantCulture, out double grade)) grade = 0.0;
+                    students.Add(new Student { ID = arr[0], Name = arr[1], Address = arr[2], Age = age, Grade = grade, School = arr[5], Status = arr[6], ScholarshipApplied = arr[7], HasFamilyAbroad = "N/A", Barangay = "" });
+                }
+            }
+
+            if (File.Exists(studentsPendingFile)) students.AddRange(ReadStudentsFromFile(studentsPendingFile, "Pending"));
+            if (File.Exists(studentsActiveFile)) students.AddRange(ReadStudentsFromFile(studentsActiveFile, "Active"));
+            if (File.Exists(studentsRejectedFile)) students.AddRange(ReadStudentsFromFile(studentsRejectedFile, "Rejected"));
+
+            // sponsors and others
+            if (File.Exists(sponsorsFile))
+            {
+                foreach (var l in File.ReadAllLines(sponsorsFile))
+                {
+                    var arr = l.Split('|');
+                    if (arr.Length < 5) continue;
+
+                    var rawContact = arr[3] ?? string.Empty;
+                    var normalized = NormalizeContact(rawContact);
+
+                    if (!IsValidContact(normalized))
+                    {
+                        // notify LGU for manual review on load
+                        notifications.Add(new Notification { Recipient = LGU_ID, Message = $"Loaded sponsor {arr[1]} (ID:{arr[0]}) has invalid contact: {rawContact}" });
+                    }
+
+                    sponsors.Add(new Sponsor { ID = arr[0], Name = arr[1], Organization = arr[2], ContactNumber = IsValidContact(normalized) ? normalized : rawContact, Status = arr.Length > 4 ? arr[4] : "Pending", MonthlyIncome = 0m });
+                }
+            }
+            if (File.Exists(sponsorsPendingFile)) sponsors.AddRange(ReadSponsorsFromFile(sponsorsPendingFile, "Pending"));
+            if (File.Exists(sponsorsApprovedFile)) sponsors.AddRange(ReadSponsorsFromFile(sponsorsApprovedFile, "Approved"));
+            if (File.Exists(sponsorsRejectedFile)) sponsors.AddRange(ReadSponsorsFromFile(sponsorsRejectedFile, "Rejected"));
+
+            if (File.Exists(scholarshipsFile))
+            {
+                foreach (var l in File.ReadAllLines(scholarshipsFile))
+                {
+                    var arr = l.Split('|');
+                    if (arr.Length < 2) continue;
+                    scholarships.Add(new Scholarship { Name = arr[0], Description = arr[1] });
+                }
+            }
+
+            if (File.Exists(sponsorshipRequestsFile))
+            {
+                foreach (var l in File.ReadAllLines(sponsorshipRequestsFile))
+                {
+                    var arr = l.Split('|');
+                    if (arr.Length < 3) continue;
+                    sponsorshipRequests.Add(new SponsorshipRequest { SponsorID = arr[0], StudentID = arr[1], Status = arr[2] });
+                }
+            }
+
+            if (File.Exists(notificationsFile))
+            {
+                foreach (var l in File.ReadAllLines(notificationsFile))
+                {
+                    var arr = l.Split('|');
+                    if (arr.Length < 2) continue;
+                    notifications.Add(new Notification { Recipient = arr[0], Message = arr[1] });
+                }
+            }
+        }
+
+        static void PreloadScholarships()
+        {
+            scholarships.Clear();
+            scholarships.Add(new Scholarship { Name = "DOST", Description = "Department of Science and Technology" });
+            scholarships.Add(new Scholarship { Name = "OWWA", Description = "Overseas Workers Welfare Administration" });
+            scholarships.Add(new Scholarship { Name = "CHED", Description = "Commission on Higher Education" });
+            scholarships.Add(new Scholarship { Name = "SPONSORSHIP", Description = "Sponsor-based scholarship" });
+        }
+
+        static void SaveData()
+        {
+            // write JSON (preferred)
+            try
+            {
+                var opts = new JsonSerializerOptions { WriteIndented = true };
+                File.WriteAllText(studentsJsonFile, JsonSerializer.Serialize(students, opts));
+            }
+            catch { /* ignore */ }
+
+            // paths for the two plain-text lists the user requested
+            string studentsListPath = Path.Combine(folderPath, "Students_List.txt");
+            string sponsorsListPath = Path.Combine(folderPath, "Sponsors_List.txt");
+
+            // 1) Students_List.txt — each student's personal info and which scholarship they belong to
+            //    NOTE: Address removed because Barangay is stored and used instead.
+            try
+            {
+                var studentsByScholarship = students
+                    .OrderBy(s => string.IsNullOrWhiteSpace(s.ScholarshipApplied) ? "ZZZ" : s.ScholarshipApplied)
+                    .ThenBy(s => s.Name)
+                    .ToList();
+
+                using var sw = new StreamWriter(studentsListPath, false);
+                sw.WriteLine("# Students List");
+                sw.WriteLine($"Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm} UTC");
+                sw.WriteLine();
+                sw.WriteLine("Format: ID|Name|Barangay|Age|Grade|School|Status|Scholarship|Course|HasFamilyAbroad");
+                sw.WriteLine();
+
+                foreach (var s in studentsByScholarship)
+                {
+                    var abroad = string.IsNullOrWhiteSpace(s.HasFamilyAbroad) ? "N/A" : s.HasFamilyAbroad;
+                    sw.WriteLine($"{s.ID}|{s.Name}|{(string.IsNullOrWhiteSpace(s.Barangay) ? "(none)" : s.Barangay)}|{s.Age}|{s.Grade.ToString("0.##", CultureInfo.InvariantCulture)}|{s.School}|{s.Status}|{(string.IsNullOrWhiteSpace(s.ScholarshipApplied) ? "(none)" : s.ScholarshipApplied)}|{s.Course}|{abroad}");
+                }
+            }
+            catch { /* ignore */ }
+
+            // 2) Sponsors_List.txt — sponsor personal info, then the students they sponsor (approved only).
+            //    Student names are printed under the sponsor line (neat, one per indented line).
+            try
+            {
+                using var sw = new StreamWriter(sponsorsListPath, false);
+                sw.WriteLine("# Sponsors List");
+                sw.WriteLine($"Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm} UTC");
+                sw.WriteLine();
+                sw.WriteLine("SponsorFormat: ID|Name|Organization|ContactNumber|Status");
+                sw.WriteLine("Sponsored students (approved) listed under sponsor, one per line, indented:");
+                sw.WriteLine();
+
+                foreach (var sp in sponsors.OrderBy(x => x.Name))
+                {
+                    sw.WriteLine($"{sp.ID}|{sp.Name}|{sp.Organization}|{sp.ContactNumber}|{sp.Status}");
+
+                    var sponsored = sponsorshipRequests
+                        .Where(r => r.SponsorID == sp.ID && r.Status == "Approved")
+                        .Select(r => students.FirstOrDefault(st => st.ID == r.StudentID))
+                        .Where(st => st != null)
+                        .OrderBy(st => st.Name)
+                        .ToList();
+
+                    if (!sponsored.Any())
+                    {
+                        sw.WriteLine("  - (no sponsored students)");
+                        sw.WriteLine();
+                        continue;
+                    }
+
+                    foreach (var st in sponsored)
+                    {
+                        // just the student name (plus ID for clarity)
+                        sw.WriteLine($"  - {st.Name} ({st.ID})");
+                    }
+                    sw.WriteLine();
+                }
+            }
+            catch { /* ignore */ }
+
+            // 3) write per-status sponsor/student lists (neat, separated) including timestamps
+            try
+            {
+                // Students Approved (Status == "Active") written to Students_Active.txt with barangay and timestamp
+                File.WriteAllLines(studentsActiveFile,
+                    students.Where(s => s.Status == "Active")
+                            .Select(s => $"{s.ID}|{s.Name}|{s.School}|{(string.IsNullOrWhiteSpace(s.ScholarshipApplied) ? "(none)" : s.ScholarshipApplied)}|{s.Status}|{(string.IsNullOrWhiteSpace(s.Barangay) ? "" : s.Barangay)}|{(s.ApprovedAt.HasValue ? s.ApprovedAt.Value.ToString("o") : "")}"));
+
+                // Students Rejected with timestamp (include barangay) - Address removed
+                File.WriteAllLines(studentsRejectedFile,
+                    students.Where(s => s.Status == "Rejected")
+                            .Select(s => $"{s.ID}|{s.Name}|{s.Age}|{s.Grade.ToString("0.##", CultureInfo.InvariantCulture)}|{s.School}|{s.Status}|{(string.IsNullOrWhiteSpace(s.ScholarshipApplied) ? "(none)" : s.ScholarshipApplied)}|{s.Course}|{(string.IsNullOrWhiteSpace(s.HasFamilyAbroad) ? "N/A" : s.HasFamilyAbroad)}|{(string.IsNullOrWhiteSpace(s.Barangay) ? "" : s.Barangay)}|{(s.RejectedAt.HasValue ? s.RejectedAt.Value.ToString("o") : "")}"));
+
+                // Sponsors Approved (append timestamp)
+                File.WriteAllLines(sponsorsApprovedFile,
+                    sponsors.Where(sp => sp.Status == "Approved")
+                            .Select(sp => $"{sp.ID}|{sp.Name}|{sp.Organization}|{sp.ContactNumber}|{sp.Status}|{(sp.ApprovedAt.HasValue ? sp.ApprovedAt.Value.ToString("o") : "")}"));
+
+                // Sponsors Rejected (append timestamp)
+                File.WriteAllLines(sponsorsRejectedFile,
+                    sponsors.Where(sp => sp.Status == "Rejected")
+                            .Select(sp => $"{sp.ID}|{sp.Name}|{sp.Organization}|{sp.ContactNumber}|{sp.Status}|{(sp.RejectedAt.HasValue ? sp.RejectedAt.Value.ToString("o") : "")}"));
+            }
+            catch { /* ignore */ }
+        }
+
+        static void LGUMenu()
+        {
+            while (true)
+            {
+                PrintHeader("\n╔══════════ LGU Staff Menu ══════════╗");
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("[1] Approve/Reject Students");
+                Console.WriteLine("[2] Approve/Reject Sponsors");
+                Console.WriteLine("[3] Review Sponsorship Requests");
+                Console.WriteLine("[4] View Scholarships");
+                Console.WriteLine("[5] View Active Students");
+                Console.WriteLine("[6] View Students by Barangay");
+                Console.WriteLine("[7] View Sponsors");
+                Console.WriteLine("[8] View Rejected Students");
+                Console.WriteLine("[9] Logout");
+                Console.ResetColor();
+
+                Console.Write("Choice: ");
+                var choice = (Console.ReadLine() ?? string.Empty).Trim();
+
+                string sel = choice switch
+                {
+                    "1" => "[1] Approve/Reject Students",
+                    "2" => "[2] Approve/Reject Sponsors",
+                    "3" => "[3] Review Sponsorship Requests",
+                    "4" => "[4] View Scholarships",
+                    "5" => "[5] View Active Students",
+                    "6" => "[6] View Students by Barangay",
+                    "7" => "[7] View Sponsors",
+                    "8" => "[8] View Rejected Students",
+                    "9" => "[9] Logout",
+                    _ => null
+                };
+                if (sel != null) HighlightSelection(sel);
+
+                switch (choice)
+                {
+                    case "1": ApproveRejectApplications(); break;
+                    case "2": ApproveRejectSponsors(); break;
+                    case "3": ReviewSponsorshipRequests(); break;
+                    case "4": ViewScholarships(); break;
+                    case "5": ViewActiveStudents(); break;
+                    case "6": ViewStudentsByBarangay(); break;
+                    case "7": ViewSponsors(); break;
+                    case "8": ViewRejectedStudents(); break;
+                    case "9": return;
+                    default: PrintError("Invalid input."); break;
+                }
+            }
+        }
+    }
+}
